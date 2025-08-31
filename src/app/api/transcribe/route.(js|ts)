@@ -1,0 +1,78 @@
+import { getDb, getBucket } from '@/lib/mongodb';
+import { auth } from '@clerk/nextjs/server';
+import OpenAI from 'openai';
+import { NextResponse } from 'next/server';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+export const revalidate = 0;
+
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+export async function POST(req) {
+  try {
+    const { userId } = auth();
+    if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+
+    const formData = await req.formData();
+    const file = formData.get('file');
+    if (!file || typeof file === 'string') {
+      return NextResponse.json({ error: 'No file provided' }, { status: 400 });
+    }
+
+    const ab = await file.arrayBuffer();
+    const buffer = Buffer.from(ab);
+    const filename = file.name || `upload-${Date.now()}`;
+    const contentType = file.type || 'application/octet-stream';
+    const size = buffer.length;
+
+    // Save raw file to GridFS
+    const bucket = await getBucket();
+    const uploadStream = bucket.openUploadStream(filename, {
+      contentType,
+      metadata: { userId }
+    });
+    uploadStream.end(buffer);
+    const fileId = await new Promise((resolve, reject) => {
+      uploadStream.on('finish', () => resolve(uploadStream.id.toString()));
+      uploadStream.on('error', reject);
+    });
+
+    // If your original route transcribed audio, keep doing it:
+    // (If this route is also used for non-audio "notes", you can guard by contentType)
+    let transcription = '';
+    if (contentType.startsWith('audio/')) {
+      const tx = await openai.audio.transcriptions.create({
+        file: new File([buffer], filename, { type: contentType }),
+        model: 'gpt-4o-transcribe',
+      });
+      transcription = tx.text || '';
+    }
+
+    // Persist metadata (this does not change your UI)
+    const db = await getDb();
+    await db.collection('recordings').insertOne({
+      userId,
+      fileId,
+      filename,
+      contentType,
+      size,
+      transcription: transcription || null,
+      summary: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      method: 'uploaded'
+    });
+
+    // IMPORTANT: keep the response fields your frontend already expects
+    return NextResponse.json({
+      success: true,
+      audioUrl: `/api/uploads/${fileId}`,  // players / links will use this
+      fileId,
+      transcription,
+    });
+  } catch (e) {
+    console.error(e);
+    return NextResponse.json({ error: 'Upload failed' }, { status: 500 });
+  }
+}
