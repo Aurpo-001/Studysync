@@ -10,3 +10,10 @@ dist
 .DS_Store
 .env.local
 *.log
+*.tsbuildinfo
+.data/
+.env*
+!.env.example
+public/build/
+AGENTS.md
+CLAUDE.md
